@@ -2,6 +2,8 @@
 
 A macOS menubar readout of AI subscription usage. It shows the server's own percentages, not estimates.
 
+The menubar shows each provider's most-used limit as percent used (`CC 32% · GPT 0% · OC 100%!`); `!` means that limit is blocking requests.
+
 | Provider | Source |
 |---|---|
 | Claude | `api.anthropic.com/api/oauth/usage` with the Claude Code token in the Keychain |

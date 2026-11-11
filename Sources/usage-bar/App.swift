@@ -15,14 +15,23 @@ final class Store: ObservableObject {
         async let o = readOpenCode()
         async let d = readDeepSeek()
         async let i = readDeepInfra()
-        readings = await [c, x, o, d, i]
+        let fresh = await [c, x, o, d, i]
+        // A failed fetch (a 429 from polling, a dropped connection) keeps the last good reading, marked stale.
+        readings = fresh.map { new in
+            guard !new.hasData, let e = new.error,
+                  var old = readings.first(where: { $0.name == new.name && $0.hasData }) else { return new }
+            if old.note == nil || old.note!.hasPrefix("Last fetch failed") {
+                old.note = "Last fetch failed (\(e)); showing \(old.asOf.formatted(date: .omitted, time: .shortened))"
+            }
+            return old
+        }
         updated = Date()
     }
 
     var title: String {
         if readings.isEmpty { return "…" }
         return readings.filter { $0.short != "DS" && $0.short != "DI" }.map { r in
-            r.windows.first.map { "\(r.short) \(Int($0.percent.rounded()))" } ?? "\(r.short) –"
+            r.binding.map { "\(r.short) \(Int($0.percent.rounded()))%\($0.blocked ? "!" : "")" } ?? "\(r.short) –"
         }.joined(separator: " · ")
     }
 }
@@ -74,14 +83,15 @@ struct PanelView: View {
 struct WindowRow: View {
     let w: UsageWindow
 
-    var tint: Color { w.percent >= 90 ? .red : w.percent >= 70 ? .orange : .accentColor }
+    var tint: Color { w.blocked || w.percent >= 90 ? .red : w.percent >= 70 ? .orange : .accentColor }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
                 Text(w.label).font(.caption)
                 Spacer()
-                Text("\(Int(w.percent.rounded()))%").font(.caption).monospacedDigit()
+                Text("\(Int(w.percent.rounded()))%\(w.blocked ? " limited" : "")").font(.caption).monospacedDigit()
+                    .foregroundStyle(w.blocked ? Color.red : Color.primary)
                 if let d = w.resetsAt {
                     Text("resets \(d, format: .relative(presentation: .numeric))")
                         .font(.caption2).foregroundStyle(.secondary)

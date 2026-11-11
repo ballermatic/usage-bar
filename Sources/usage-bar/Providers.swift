@@ -5,6 +5,7 @@ struct UsageWindow: Identifiable {
     let label: String
     let percent: Double
     let resetsAt: Date?
+    var blocked = false
 }
 
 struct Reading: Identifiable {
@@ -15,6 +16,11 @@ struct Reading: Identifiable {
     var facts: [String] = []
     var note: String? = nil
     var error: String? = nil
+    var asOf = Date()
+
+    var hasData: Bool { !windows.isEmpty || !facts.isEmpty }
+    /// The window closest to its limit; a blocked window always wins.
+    var binding: UsageWindow? { windows.max { ($0.blocked ? 1000 : $0.percent) < ($1.blocked ? 1000 : $1.percent) } }
 }
 
 private func parseDate(_ s: String) -> Date? {
@@ -59,10 +65,25 @@ func readClaude() async -> Reading {
             "Authorization": "Bearer \(token)", "anthropic-beta": "oauth-2025-04-20"])
         if code == 401 { r.error = "Token expired. Run Claude Code once to refresh."; return r }
         guard code == 200 else { r.error = "HTTP \(code)"; return r }
-        for (key, label) in [("five_hour", "5 hour"), ("seven_day", "Weekly")] {
-            if let w = j[key] as? [String: Any], let u = w["utilization"] as? Double {
-                r.windows.append(UsageWindow(label: label, percent: u,
-                    resetsAt: (w["resets_at"] as? String).flatMap(parseDate)))
+        if let limits = j["limits"] as? [[String: Any]], !limits.isEmpty {
+            // Newer responses list every limit, including model-scoped weekly ones.
+            for l in limits {
+                guard let p = (l["percent"] as? NSNumber)?.doubleValue else { continue }
+                let kind = l["kind"] as? String ?? ""
+                let model = ((l["scope"] as? [String: Any])?["model"] as? [String: Any])?["display_name"] as? String
+                let label = kind == "session" ? "5 hour"
+                    : kind == "weekly_all" ? "Weekly"
+                    : model.map { "Weekly (\($0))" } ?? kind.replacingOccurrences(of: "_", with: " ").capitalized
+                r.windows.append(UsageWindow(label: label, percent: p,
+                    resetsAt: (l["resets_at"] as? String).flatMap(parseDate),
+                    blocked: p >= 100 || (l["severity"] as? String).map { $0 == "blocked" || $0 == "exceeded" } == true))
+            }
+        } else {
+            for (key, label) in [("five_hour", "5 hour"), ("seven_day", "Weekly")] {
+                if let w = j[key] as? [String: Any], let u = (w["utilization"] as? NSNumber)?.doubleValue {
+                    r.windows.append(UsageWindow(label: label, percent: u,
+                        resetsAt: (w["resets_at"] as? String).flatMap(parseDate), blocked: u >= 100))
+                }
             }
         }
         if r.windows.isEmpty { r.error = "Unexpected response" }
@@ -80,9 +101,10 @@ func readOpenCode() async -> Reading {
                                           headers: ["Authorization": "Bearer \(key)"])
         guard code == 200, let u = j["usage"] as? [String: Any] else { r.error = "HTTP \(code)"; return r }
         for (key, label) in [("rolling", "5 hour"), ("weekly", "Weekly"), ("monthly", "Monthly")] {
-            if let w = u[key] as? [String: Any], let p = w["percent"] as? Double {
+            if let w = u[key] as? [String: Any], let p = (w["percent"] as? NSNumber)?.doubleValue {
                 r.windows.append(UsageWindow(label: label, percent: p,
-                    resetsAt: (w["resetsAt"] as? String).flatMap(parseDate)))
+                    resetsAt: (w["resetsAt"] as? String).flatMap(parseDate),
+                    blocked: (w["status"] as? String).map { $0 != "ok" } ?? (p >= 100)))
             }
         }
         if r.windows.isEmpty { r.error = "Unexpected response" }
@@ -131,9 +153,11 @@ func readCodex() async -> Reading {
         let reset = (w["resets_at"] as? Double).map { Date(timeIntervalSince1970: $0) }
         // A window that has already reset since the last log line is back at zero.
         let expired = reset.map { $0 < Date() } ?? false
-        r.windows.append(UsageWindow(label: label, percent: expired ? 0 : used, resetsAt: expired ? nil : reset))
+        r.windows.append(UsageWindow(label: label, percent: expired ? 0 : used, resetsAt: expired ? nil : reset,
+                                     blocked: !expired && used >= 100))
     }
     let age = Date().timeIntervalSince(asOf)
+    r.asOf = asOf
     if age > 600 { r.note = "As of \(Self_ago(age)); Codex only updates while it runs" }
     return r
 }
