@@ -43,10 +43,10 @@ private func keychain(_ service: String) -> String? {
     return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-private func getJSON(_ url: String, headers: [String: String]) async throws -> ([String: Any], Int) {
+private func getJSON(_ url: String, headers: [String: String], session: URLSession = .shared) async throws -> ([String: Any], Int) {
     var req = URLRequest(url: URL(string: url)!, timeoutInterval: 15)
     for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-    let (data, resp) = try await URLSession.shared.data(for: req)
+    let (data, resp) = try await session.data(for: req)
     let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
     let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
     return (obj, code)
@@ -112,58 +112,52 @@ func readOpenCode() async -> Reading {
     return r
 }
 
-// MARK: Codex — last rate_limits event written to the newest session log
+// MARK: Codex — live subscription usage, authenticated with the Codex login
 
-func readCodex() async -> Reading {
+func readCodex(authURL: URL? = nil, session: URLSession = .shared) async -> Reading {
     var r = Reading(name: "Codex", short: "GPT")
-    let fm = FileManager.default
-    let root = fm.homeDirectoryForCurrentUser.appendingPathComponent(".codex/sessions")
+    let home = ProcessInfo.processInfo.environment["CODEX_HOME"].map { URL(fileURLWithPath: $0) }
+        ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+    guard let data = try? Data(contentsOf: authURL ?? home.appendingPathComponent("auth.json")),
+          let auth = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let tokens = auth["tokens"] as? [String: Any],
+          let token = tokens["access_token"] as? String, !token.isEmpty
+    else { r.error = "No Codex subscription login. Sign in with Codex."; return r }
 
-    func newestChildren(_ dir: URL) -> [URL] {
-        ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+    var headers = ["Authorization": "Bearer \(token)"]
+    if let account = tokens["account_id"] as? String, !account.isEmpty {
+        headers["ChatGPT-Account-Id"] = account
     }
-    // Walk year/month/day newest first; take the newest log that holds a rate_limits event.
-    var found: (Date, [String: Any])?
-    outer: for y in newestChildren(root) { for m in newestChildren(y) { for d in newestChildren(m) {
-        let logs = ((try? fm.contentsOfDirectory(at: d, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
-            .filter { $0.pathExtension == "jsonl" }
-            .sorted { ((try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
-                    > ((try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast) }
-        for f in logs {
-            guard let h = try? FileHandle(forReadingFrom: f) else { continue }
-            defer { try? h.close() }
-            let size = (try? h.seekToEnd()) ?? 0
-            try? h.seek(toOffset: size > 2_000_000 ? size - 2_000_000 : 0)
-            let text = String(decoding: (try? h.readToEnd()) ?? Data(), as: UTF8.self)
-            for line in text.split(separator: "\n").reversed() where line.contains("\"rate_limits\"") {
-                guard let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
-                let payload = o["payload"] as? [String: Any]
-                if let rl = payload?["rate_limits"] as? [String: Any], rl["primary"] is [String: Any] {
-                    let ts = (o["timestamp"] as? String).flatMap(parseDate)
-                        ?? ((try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date())
-                    found = (ts, rl); break outer
-                }
-            }
-        }
-    } } }
-    guard let (asOf, rl) = found else { r.error = "No Codex rate-limit data yet"; return r }
-    for (key, label) in [("primary", "5 hour"), ("secondary", "Weekly")] {
-        guard let w = rl[key] as? [String: Any], let used = w["used_percent"] as? Double else { continue }
-        let reset = (w["resets_at"] as? Double).map { Date(timeIntervalSince1970: $0) }
-        // A window that has already reset since the last log line is back at zero.
-        let expired = reset.map { $0 < Date() } ?? false
-        r.windows.append(UsageWindow(label: label, percent: expired ? 0 : used, resetsAt: expired ? nil : reset,
-                                     blocked: !expired && used >= 100))
-    }
-    let age = Date().timeIntervalSince(asOf)
-    r.asOf = asOf
-    if age > 600 { r.note = "As of \(Self_ago(age)); Codex only updates while it runs" }
+    do {
+        let (j, code) = try await getJSON("https://chatgpt.com/backend-api/wham/usage",
+                                        headers: headers, session: session)
+        if code == 401 { r.error = "Codex login expired. Run Codex to refresh or sign in again."; return r }
+        guard code == 200 else { r.error = "HTTP \(code)"; return r }
+        return codexReading(j)
+    } catch { r.error = error.localizedDescription }
     return r
 }
 
-func Self_ago(_ s: TimeInterval) -> String {
-    s < 3600 ? "\(Int(s / 60)) min ago" : s < 86400 ? "\(Int(s / 3600)) h ago" : "\(Int(s / 86400)) d ago"
+func codexReading(_ json: [String: Any]) -> Reading {
+    var r = Reading(name: "Codex", short: "GPT")
+    guard let limits = json["rate_limit"] as? [String: Any] else {
+        r.error = "Unexpected Codex usage response"; return r
+    }
+    for (key, label) in [("primary_window", "5 hour"), ("secondary_window", "Weekly")] {
+        guard let window = limits[key] as? [String: Any],
+              let used = (window["used_percent"] as? NSNumber)?.doubleValue,
+              used.isFinite, used >= 0 else { continue }
+        let reset = (window["reset_at"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+        // Only the server can report usage after a reset; never infer zero from a timestamp.
+        r.windows.append(UsageWindow(label: label, percent: used, resetsAt: reset, blocked: used >= 100))
+    }
+    if r.windows.isEmpty {
+        r.error = "Unexpected Codex usage response"
+    } else if limits["limit_reached"] as? Bool == true || limits["allowed"] as? Bool == false {
+        let binding = r.windows.indices.max { r.windows[$0].percent < r.windows[$1].percent }!
+        r.windows[binding].blocked = true
+    }
+    return r
 }
 
 // MARK: DeepSeek — prepaid balance
