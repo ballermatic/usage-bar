@@ -29,7 +29,10 @@ struct CodexTests {
         try await tests.testLiveRequestAndFailures()
         if CommandLine.arguments.contains("--live") {
             let live = await readCodex()
-            XCTAssertNil(live.error)
+            if let error = live.error {
+                FileHandle.standardError.write(Data("Live Codex check failed: \(error)\n".utf8))
+                exit(1)
+            }
             print("Live Codex: " + live.windows.map { "\($0.label): \($0.percent)%" }.joined(separator: ", "))
         }
         print("Passed all 6 Codex regression tests")
@@ -108,7 +111,7 @@ struct CodexTests {
             let failed = await readCodex(authURL: auth, session: session)
             XCTAssertNotNil(failed.error)
             XCTAssertFalse(failed.hasData)
-            if status == 401 { XCTAssertTrue(failed.error?.contains("expired") == true) }
+            if status == 401 { XCTAssertTrue(failed.error?.contains("HTTP 401") == true) }
         }
 
         CodexProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
@@ -118,7 +121,7 @@ struct CodexTests {
 
         try Data("{}".utf8).write(to: auth)
         let missingLogin = await readCodex(authURL: auth, session: session)
-        XCTAssertTrue(missingLogin.error?.contains("Sign in") == true)
+        XCTAssertTrue(missingLogin.error?.contains("auth.json") == true)
         XCTAssertNil(missingLogin.binding)
     }
 }

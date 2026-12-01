@@ -122,7 +122,7 @@ func readCodex(authURL: URL? = nil, session: URLSession = .shared) async -> Read
           let auth = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let tokens = auth["tokens"] as? [String: Any],
           let token = tokens["access_token"] as? String, !token.isEmpty
-    else { r.error = "No Codex subscription login. Sign in with Codex."; return r }
+    else { r.error = "Could not read a Codex subscription token from auth.json."; return r }
 
     var headers = ["Authorization": "Bearer \(token)"]
     if let account = tokens["account_id"] as? String, !account.isEmpty {
@@ -131,7 +131,7 @@ func readCodex(authURL: URL? = nil, session: URLSession = .shared) async -> Read
     do {
         let (j, code) = try await getJSON("https://chatgpt.com/backend-api/wham/usage",
                                         headers: headers, session: session)
-        if code == 401 { r.error = "Codex login expired. Run Codex to refresh or sign in again."; return r }
+        if code == 401 { r.error = "Codex usage rejected the saved token (HTTP 401). Run Codex to refresh it."; return r }
         guard code == 200 else { r.error = "HTTP \(code)"; return r }
         return codexReading(j)
     } catch { r.error = error.localizedDescription }

@@ -12,7 +12,7 @@ The menubar shows each provider's most-used limit as percent used (`CC 32% · GP
 | DeepSeek | `api.deepseek.com/user/balance` (Keychain `dev.pi.deepseek-api-key`) |
 | DeepInfra | `api.deepinfra.com/payment/checklist` (Keychain `dev.pi.deepinfra-api-key`); billing state only |
 
-The Claude, Codex and OpenCode endpoints are undocumented and may change. Codex usage is polled live every minute, even when Codex is idle. If its login expires, run Codex to refresh or sign in again; failed polls keep the last good reading marked stale, rather than guessing 0%.
+The Claude, Codex and OpenCode endpoints are undocumented and may change. Codex usage is polled live every minute, even when Codex is idle. If the usage endpoint rejects the saved token, run Codex to refresh it; failed polls keep the last good reading marked stale, rather than guessing 0%.
 
 ## Test
 
@@ -22,4 +22,6 @@ Run `scripts/test.sh` for offline Codex regression tests using only Apple's Comm
 
     scripts/install.sh
 
-This builds a release app, installs it to `~/Applications/Usage Bar.app` and adds it as a login item. The first run asks for Keychain access; choose Always Allow.
+This builds a release app, installs it to your personal Applications folder (`~/Applications`, not `/Applications`), and registers a per-user LaunchAgent to open it when you log in. Quitting leaves it closed until you open it again or log in again. The first run may ask for Keychain access; choose Always Allow.
+
+To reopen it manually, search for **Usage Bar** in Spotlight or run `open "$HOME/Applications/Usage Bar.app"`.
