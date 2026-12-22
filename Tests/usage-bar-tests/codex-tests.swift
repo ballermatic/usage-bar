@@ -20,6 +20,30 @@ private func XCTAssertEqual<T: Equatable>(_ lhs: T, _ rhs: T, file: StaticString
 @main
 struct CodexTests {
     static func main() async throws {
+        let fixture = #"{"command":{"data":{"groups":[{"buckets":[{"id":"3p-weekly","remaining_fraction":0},{"id":"gemini-weekly","remaining_fraction":0.75},{"id":"gemini-5h","remaining_fraction":0.002,"reset_time":"2026-12-16T03:57:33Z"}]}]}}}"#
+        let google = googleReading(Data(fixture.utf8))
+        XCTAssertEqual(google.windows.map(\.percent), [99.8, 25])
+        XCTAssertEqual(google.binding?.blocked, false)
+        XCTAssertNotNil(google.binding?.resetsAt)
+        XCTAssertFalse(googleReading(Data("{}".utf8)).hasData)
+        if CommandLine.arguments.contains("--google") {
+            let live = await readGoogle()
+            XCTAssertTrue(live.hasData)
+            print("Gemini used:", live.windows.map(\.percent))
+        }
+        // Every provider logo parses into a shape that fills its 24-point grid.
+        for (key, shape) in ProviderIcon.shapes {
+            let box = shape.boundingBoxOfPath
+            precondition(!shape.isEmpty && box.minX >= -0.5 && box.minY >= -0.5 && box.maxX <= 24.5 && box.maxY <= 24.5
+                && box.width > 12 && box.height > 12, "Logo \(key) parsed to \(box)")
+        }
+        XCTAssertEqual(Set(ProviderIcon.shapes.keys), ["CC", "GPT", "GEM", "OC", "DS", "DI"])
+        // A failed fetch or no data shows as unknown, never as a percentage.
+        var stale = codexReading(CodexTests().response())
+        XCTAssertFalse(stale.unknown)
+        stale.stale = true
+        XCTAssertTrue(stale.unknown)
+        XCTAssertTrue(Reading(name: "Claude", short: "CC", error: "HTTP 429").unknown)
         let tests = CodexTests()
         tests.testServerUsageIsNotZeroedWhenResetTimestampIsPast()
         tests.testFullWeeklyWindowWins()

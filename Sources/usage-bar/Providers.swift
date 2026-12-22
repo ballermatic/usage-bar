@@ -17,8 +17,12 @@ struct Reading: Identifiable {
     var note: String? = nil
     var error: String? = nil
     var asOf = Date()
+    /// The latest fetch failed (a 429, a dropped connection); the values are from an earlier fetch.
+    var stale = false
 
     var hasData: Bool { !windows.isEmpty || !facts.isEmpty }
+    /// The menubar shows a prohibited sign instead of a percentage when current usage is unknown.
+    var unknown: Bool { stale || binding == nil }
     /// The window closest to its limit; a blocked window always wins.
     var binding: UsageWindow? { windows.max { ($0.blocked ? 1000 : $0.percent) < ($1.blocked ? 1000 : $1.percent) } }
 }
@@ -50,6 +54,59 @@ private func getJSON(_ url: String, headers: [String: String], session: URLSessi
     let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
     let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
     return (obj, code)
+}
+
+// MARK: Google — Antigravity CLI owns login and token refresh.
+
+func googleReading(_ data: Data) -> Reading {
+    struct Quota: Decodable {
+        struct Command: Decodable { let data: Groups }
+        struct Groups: Decodable { let groups: [Group] }
+        struct Group: Decodable { let buckets: [Bucket] }
+        struct Bucket: Decodable {
+            let id: String
+            let remaining_fraction: Double?
+            let reset_time: String?
+        }
+        let command: Command
+    }
+    let failure = Reading(name: "Google Gemini", short: "GEM", error: "Gemini quota unavailable")
+    guard let quota = try? JSONDecoder().decode(Quota.self, from: data) else { return failure }
+    let buckets = quota.command.data.groups.flatMap(\.buckets)
+    var reading = Reading(name: failure.name, short: failure.short)
+    for (id, label) in [("gemini-5h", "5h"), ("gemini-weekly", "Weekly")] {
+        guard let bucket = buckets.first(where: { $0.id == id }),
+              let left = bucket.remaining_fraction, (0...1).contains(left) else { return failure }
+        reading.windows.append(UsageWindow(label: label, percent: (1 - left) * 100,
+            resetsAt: bucket.reset_time.flatMap(parseDate), blocked: left == 0))
+    }
+    return reading
+}
+
+func readGoogle() async -> Reading {
+    await Task.detached(priority: .utility) {
+        let process = Process()
+        let paths = ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"]
+        guard let path = paths.first(where: FileManager.default.isExecutableFile(atPath:)) else {
+            return Reading(name: "Google Gemini", short: "GEM", error: "Antigravity CLI not found")
+        }
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = ["usage", "--json"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 15) {
+                if process.isRunning { process.terminate() }
+            }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            if process.terminationStatus == 0 { return googleReading(data) }
+        } catch {}
+        return Reading(name: "Google Gemini", short: "GEM", error: "Check agy usage and sign-in")
+    }.value
 }
 
 // MARK: Claude — OAuth token Claude Code keeps in the Keychain
